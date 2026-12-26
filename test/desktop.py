@@ -1,6 +1,8 @@
 import datetime
 import pathlib
 import runpy
+import os
+import sys
 from unittest.mock import patch
 
 script = pathlib.Path(__file__).resolve().parents[1]/'scripts/campus-desktop.pyw'
@@ -142,27 +144,123 @@ with tempfile.TemporaryDirectory() as temp:
         assert app['package_version'](package) == '0.1.0'
 print('Update rollback passed.')
 
-# A fake shell avoids changing the actual desktop and Startup folder.
+# Drive the real installer logic with a temporary registry substitute and real
+# Windows .lnk files confined to an isolated folder.
 from types import SimpleNamespace
+sys.path.insert(0, str(script.parent))
+import campus_setup as setup
+
+
+def rejected(call):
+    try:
+        call()
+    except (RuntimeError, ValueError, OSError, StopIteration):
+        return
+    raise AssertionError('unsafe installation accepted')
+
+
 with tempfile.TemporaryDirectory() as temp:
     root = pathlib.Path(temp)
     source = root / 'setup.exe'
     source.write_bytes(b'fixture')
-    home = root / 'program'
-    link = root / '成电校园（独立版）.lnk'
-    shortcut = SimpleNamespace(Save=lambda: link.touch())
-    shell = SimpleNamespace(SpecialFolders=lambda _: str(root), CreateShortcut=lambda _: shortcut)
-    result = iter([app['wc'].IDYES, app['wc'].IDOK, app['wc'].IDNO, app['wc'].IDYES])
-    with patch.dict(app['install_bundle'].__globals__, HOME=home, FROZEN=True, Dispatch=lambda _: shell,
-                    verify_bundle=lambda: None, gui=SimpleNamespace(MessageBox=lambda *_: next(result)),
-                    startup=lambda: root/'startup.lnk', sys=SimpleNamespace(executable=str(source))):
-        app['install_bundle']()
-        assert link.exists() and shortcut.Arguments == '--run'
-        target = home / 'Campus.exe'
-        assert pathlib.Path(shortcut.TargetPath) == target and target.read_bytes() == source.read_bytes()
-        app['install_bundle']()
-        assert not target.exists() and not link.exists() and source.exists()
-print('Isolated standalone setup and uninstall passed.')
+    legacy = root / 'program'
+    other = root / '中文 目录'
+    shell = SimpleNamespace(SpecialFolders=lambda _: str(root),
+                            CreateShortcut=app['Dispatch']('WScript.Shell').CreateShortcut)
+    desktop, startup = setup.shortcut_targets(shell)
+    registry = []
+    def install(folder, shortcut=True):
+        return setup.install(source, folder, setup.detect(), shortcut, True, True, lambda _: None)
+    with patch.multiple(setup, DEFAULT=legacy, Dispatch=lambda _: shell,
+                        register=registry.append, location=lambda: registry[-1] if registry else None):
+        for bad in ('relative', root.anchor, str(root/'..'/'test'), 'C:/CON/foo', 'C:/a:b', '//server/share/test'):
+            rejected(lambda: setup.directory(bad))
+        other.mkdir()
+        foreign = other / 'Campus.exe'
+        foreign.write_bytes(b'other')
+        rejected(lambda: install(other))
+        assert foreign.read_bytes() == b'other'
+        foreign.unlink()
+        setup.save_link(shell, desktop, other)
+        rejected(lambda: install(legacy))
+        assert setup.owns_link(shell, desktop, other)
+        desktop.unlink()
+        install(legacy)
+        assert setup.detect() == legacy and setup.owns_link(shell, desktop, legacy)
+        registry.clear()  # Pre-registry releases were installed under the default path.
+        assert setup.detect() == legacy
+        setup.save_link(shell, startup, legacy)
+        (legacy/'window.json').write_text('{}')
+        (legacy/'unrelated.txt').write_text('keep')
+        (legacy/'data').mkdir()
+        (legacy/'data'/'fixture').write_bytes(b'fixture')
+        source.write_bytes(b'updated')
+        with patch.object(setup, 'register', side_effect=OSError('fixture')):
+            rejected(lambda: install(legacy))
+            assert (legacy/'Campus.exe').read_bytes() == b'fixture'
+            rejected(lambda: install(other))
+            assert setup.owns_link(shell, desktop, legacy) and setup.owns_link(shell, startup, legacy)
+            assert setup.managed(legacy) and not list(other.iterdir())
+        install(legacy)
+        assert (legacy/'Campus.exe').read_bytes() == b'updated'
+        install(other)
+        assert setup.detect() == other and not (legacy/'Campus.exe').exists()
+        assert setup.owns_link(shell, desktop, other) and setup.owns_link(shell, startup, other)
+        assert (other/'window.json').read_text() == '{}'
+        assert not (other/'unrelated.txt').exists() and (legacy/'unrelated.txt').exists()
+        with patch.dict(os.environ):
+            setup.configure_runtime(other/'Campus.exe')
+            assert pathlib.Path(os.environ['UESTC_CLI_CONFIG_DIR']) == other/'data'
+        install(other, shortcut=False)
+        assert not desktop.exists() and startup.exists()
+        setup.save_link(shell, desktop, legacy)
+        setup.uninstall(other)
+        assert not startup.exists() and setup.owns_link(shell, desktop, legacy)
+        assert not (other/'Campus.exe').exists() and setup.detect() is None
+        assert (other/'data'/'fixture').read_bytes() == b'fixture'
+        rejected(lambda: setup.uninstall(root))
+        assert source.exists()
+        # Tk worker runs COM in its own apartment, with the same isolated shell.
+        for theme in app['TrayPanel'].palettes:
+            wizard = setup.Wizard(source, '2.1.2', app['icon_path'](), theme, lambda: None, lambda: None,
+                                  None, other, False, False, True, app['crest_image'])
+            wizard.root.withdraw()
+            assert wizard.local_data.get() and str(wizard.portable_box['state']) == 'disabled'
+            wizard.path.set(root.anchor)
+            assert wizard.apply['state'] == 'disabled'
+            wizard.path.set(str(other))
+            assert wizard.apply['state'] == 'normal'
+            with patch('tkinter.messagebox.askyesno', return_value=False):
+                wizard.root.after(8000, wizard.root.destroy)
+                wizard.root.after(10, wizard.submit)
+                wizard.root.mainloop()
+            assert setup.detect() == other and setup.portable(other)
+            assert (other/'data'/'fixture').read_bytes() == b'fixture'
+            setup.uninstall(other)
+    print('Windows setup, migration, retained data, shortcuts and rollback passed.')
+
+    # A Windows release may ship without a CLI archive.
+    name = 'uestc-campus-2.1.3-windows-x64-setup.exe'
+    url = app['ASSETS'] + 'v2.1.3/' + name
+    digest = hashlib.sha256(b'setup').hexdigest()
+    meta = dict(tag_name='v2.1.3', assets=[dict(browser_download_url=url, digest='sha256:'+digest)])
+    def get(url, limit):
+        return json.dumps(meta) if url == app['RELEASES'] else b'setup'
+    with patch.dict(os.environ, LOCALAPPDATA=temp), patch.dict(app['release_info'].__globals__, FROZEN=True, read_release=get):
+        info = app['release_info']('2.1.2')
+        assert info[:3] == ('2.1.3', url, digest) and app['release_info']('2.1.3') is None
+        for key in ('draft', 'prerelease'):
+            meta[key] = True
+            assert app['release_info']('2.1.2') is None
+            meta[key] = False
+        rejected(lambda: app['download_setup'](('2.1.3', url, '0'*64, '')))
+        rejected(lambda: app['download_setup'](('2.1.3', 'https://example.org/other', digest, '')))
+        assert not (root/'UestcCampus').exists()
+        assert app['download_setup'](info).read_bytes() == b'setup'
+        meta['assets'][0]['digest'] = ''
+        rejected(lambda: app['release_info']('2.1.2'))
+    print('Windows-specific update selection and SHA-256 validation passed.')
+
 
 with tempfile.TemporaryDirectory() as temp:
     folder = pathlib.Path(temp)
@@ -241,7 +339,7 @@ def check_tray_panel():
     campus = SimpleNamespace(locked=False, masked=False, mode='', profile=0, options={}, hotkeys={31:''},
                              profiles=app['Profiles'](script/'mock'), busy_keys=lambda keys: {'T','E'},
                              agenda=app['Agenda'](), sync_label='sync', key_error='快捷键被占用 · Ctrl+Alt+T / E',
-                             widget=None, checking=False, installing=False, release=None, release_label='检查更新',
+                             widget=None, checking=False, installing=False, release=None, release_label='检查更新', current_version='2.1.2',
                              messages=queue.Queue(), sync_option=lambda: script/'mock-sync-option')
     campus.agenda.health = '校园账号已登录'
     campus.agenda.warning = 'private notice'
@@ -291,7 +389,15 @@ def check_tray_panel():
             assert panel.page == 'updates' and '重新检查' in page_text()
             campus.release = ('v3.0.0', '', '', '示例更新说明')
             panel.draw('updates')
-            assert '示例更新说明' in page_text()
+            assert '示例更新说明' in page_text() and 'v2.1.2' in page_text()
+            with patch.dict(panel.update_page.__globals__, FROZEN=True):
+                panel.draw('updates')
+                assert '打开 GitHub 发布页' in page_text() and '下载并打开安装向导' in page_text()
+                activate('recheck')
+                assert panel.page == 'updates'
+                activate(('release-page', campus.release))
+                assert campus.messages.get_nowait() == ('tray', ('release-page', campus.release))
+                panel.visible = True
             campus.release = None
             for page, action, target in [('home', 12, 'enable'), ('accounts', 17, 'add')]:
                 panel.draw(page)

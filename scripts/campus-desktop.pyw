@@ -26,7 +26,7 @@ import win32gui as gui
 from win32com.client import Dispatch
 
 FROZEN = bool(getattr(sys, 'frozen', False))
-HOME = Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'UestcCampus' if FROZEN else Path(__file__).resolve().parent
+HOME = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
 NAME = '成电校园'
 PORT = 3721
 EVENT = rf'Local\UestcCampusDesktop{PORT}'
@@ -84,6 +84,20 @@ def icon_path():
     return local if local.is_file() else HOME / 'windows/uestc.ico'
 
 
+def crest_image(root, size):
+    # Tk reads PNGs directly from the existing multi-resolution ICO.
+    import tkinter as tk
+    import struct
+    data = icon_path().read_bytes()
+    try:
+        count = struct.unpack_from('<H', data, 4)[0]
+        frames = [struct.unpack_from('<B7xII', data, 6 + 16 * i) for i in range(count)]
+        _, length, start = min(frames, key=lambda f: abs((f[0] or 256) - size))
+    except struct.error as exc:
+        raise ValueError('invalid campus icon') from exc
+    return tk.PhotoImage(master=root, data=data[start:start+length], format='png')
+
+
 def startup():
     return Path(Dispatch('WScript.Shell').SpecialFolders('Startup')) / 'UESTC Campus Tray.lnk'
 
@@ -136,12 +150,37 @@ def release_info(current):
     version = tag.removeprefix('v')
     if data.get('prerelease') or data.get('draft') or version_number(version) <= version_number(current):
         return None
-    name = f'uestc-cli-{version}.tgz'
+    if tag != 'v' + version:
+        raise ValueError('unexpected release tag')
+    name = f'uestc-campus-{version}-windows-x64-setup.exe' if FROZEN else f'uestc-cli-{version}.tgz'
     url = ASSETS + tag + '/' + name
     asset = next(item for item in data['assets'] if item['browser_download_url'] == url)
     if not re.fullmatch('sha256:[0-9a-f]{64}', asset.get('digest') or ''):
         raise ValueError('no digest')
     return version, url, asset['digest'][7:], (data.get('body') or '无更新说明')[:1600]
+
+
+def download_setup(info):
+    version, url, digest, _ = info
+    version_number(version)
+    name = f'uestc-campus-{version}-windows-x64-setup.exe'
+    if url != ASSETS + 'v' + version + '/' + name:
+        raise ValueError('unexpected setup URL')
+    content = read_release(url, 128 * 1024 * 1024)
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise ValueError('invalid setup checksum')
+    # Keep a single verified installer in the user's update cache.
+    folder = Path(os.environ['LOCALAPPDATA']) / 'UestcCampus' / 'Updates'
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / 'CampusUpdate.exe'
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+        temp = Path(tmp.name)
+    try:
+        temp.write_bytes(content)
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+    return target
 
 
 def package_version(folder):
@@ -761,17 +800,11 @@ class TrayPanel:
                                        fill=self.colors[color], outline='')
 
     def crest(self):
-        # Tk reads PNGs directly from the existing multi-resolution ICO.
         import tkinter as tk
-        import struct
         try:
-            data = icon_path().read_bytes()
-            count = struct.unpack_from('<H', data, 4)[0]
-            frames = [struct.unpack_from('<B7xII', data, 6 + 16 * i) for i in range(count)]
-            _, length, start = min(frames, key=lambda f: abs((f[0] or 256) - self.px(40)))
-            self.logo = tk.PhotoImage(master=self.root, data=data[start:start+length], format='png')
+            self.logo = crest_image(self.root, self.px(40))
             self.canvas.create_image(self.px(36), self.px(36), image=self.logo)
-        except (tk.TclError, OSError, struct.error, ValueError):
+        except (tk.TclError, OSError, ValueError):
             self.glyph(36, 36, 'school', 'purple', 30)
 
     def button(self, action, x, y, width, height, base='bg', hover='hover'):
@@ -802,7 +835,7 @@ class TrayPanel:
             badge = self.text(289, y, hint, 12, tone, 'e')
             left = self.canvas.bbox(badge)[0]/self.scale
             self.canvas.tag_lower(self.rect(left-6, y-12, 297, y+12, 10, tint), badge)
-        elif isinstance(action, str) or action in (5, 13, 15, 16):
+        elif isinstance(action, str) or action in (5, 13, 15, 16) or (isinstance(action, tuple) and action[0] == 'release-page'):
             self.glyph(292, y, 'next', size=12)
         elif action in range(7,12) and self.active == action:
             self.glyph(290, y, 'check', 'purple')
@@ -1069,13 +1102,14 @@ class TrayPanel:
 
     def update_page(self):
         c = self.campus
+        self.notes([f'当前版本  v{c.current_version}  ·  ' + ('Windows 独立版' if FROZEN else '脚本版')], 'info')
         if c.installing or c.checking:
-            self.notes(['正在更新…' if c.installing else '正在检查新版本…'], 'sync')
+            self.notes(['正在下载并校验…' if c.installing else '正在检查新版本…'], 'sync')
             return
         if c.release:
             self.notes(['发现新版本 ' + c.release[0]], 'update', 'green', 'mint')
             self.notes([c.release[3]], 'history', 'purple', 'lilac')
-            label = '打开下载页面' if FROZEN else '查看安装确认'
+            label = '下载并打开安装向导' if FROZEN else '查看安装确认'
             action = ('review-update', c.release)
         else:
             self.notes([c.release_label.split(' · ')[0]], 'update', 'blue', 'sky')
@@ -1083,6 +1117,10 @@ class TrayPanel:
         self.button(action, 13, self.y+4, 294, 39, 'action', 'active')
         self.text(160, self.y+23, label, 14, 'white', 'center', True)
         self.y += 46
+        if c.release:
+            self.row('recheck', '重新检查', 'sync', 'blue')
+            if FROZEN:
+                self.row(('release-page', c.release), '打开 GitHub 发布页', 'open')
 
     def widget_options(self):
         widget = self.campus.widget
@@ -1297,8 +1335,8 @@ class TrayPanel:
             self.draw('add')
         elif action == 13:
             self.draw('history')
-        elif action == 5:
-            if not self.campus.release:
+        elif action in (5, 'recheck'):
+            if action == 'recheck' or not self.campus.release:
                 self.campus.check_release()
             self.draw('updates')
         elif action == 12 and not self.campus.sync_option().is_file():
@@ -1547,13 +1585,15 @@ def verify_bundle():
     # Verify the frozen GUI resources as well as Node before replacing an installation.
     if not icon_path().is_file():
         raise RuntimeError('Missing Windows campus icon')
-    import tkinter as tk
-    root = tk.Tk()
-    try:
-        root.withdraw()
-        root.update_idletasks()
-    finally:
-        root.destroy()
+    # The interactive wizard already has a Tk root on the main thread.
+    if threading.current_thread() is threading.main_thread():
+        import tkinter as tk
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            root.update_idletasks()
+        finally:
+            root.destroy()
     _, node, cli, _ = settings()
     expected = package_version(cli.parents[2])
     probe = subprocess.run([str(node), str(cli), '--version'], timeout=15, check=True,
@@ -1563,48 +1603,18 @@ def verify_bundle():
 
 
 def install_bundle():
-    """Keep the installed tray separate from the npm and script-based launchers."""
-    shell = Dispatch('WScript.Shell')
-    target = HOME / 'Campus.exe'
-    link = Path(shell.SpecialFolders('Desktop')) / '成电校园（独立版）.lnk'
-    if Path(sys.executable).resolve() == target.resolve():
+    import campus_setup
+    source = Path(sys.executable)
+    if '--run' in sys.argv or (source.name.lower() == 'campus.exe' and campus_setup.managed(source.parent)):
+        campus_setup.configure_runtime(source)
         Campus().run()
         return
-    if link.exists() and Path(shell.CreateShortcut(str(link)).TargetPath) != target:
-        raise RuntimeError('unmanaged shortcut')
-    if target.exists() and not (HOME / 'managed.txt').exists():
-        raise RuntimeError('unmanaged installation')
-    prompt = '安装成电校园到当前用户并创建桌面快捷方式？\n无需管理员权限。'
-    if target.exists():
-        prompt = '更新成电校园？\n选择“否”可卸载独立版，保留校园账号与个人数据。'
-    action = gui.MessageBox(0, prompt, NAME, wc.MB_YESNOCANCEL | wc.MB_ICONQUESTION)
-    if action == wc.IDNO and target.exists():
-        if gui.MessageBox(0, '确认卸载独立版？请先退出系统托盘。', NAME, wc.MB_YESNO) == wc.IDYES:
-            target.unlink()
-            link.unlink(missing_ok=True)
-            if startup().exists() and Path(shell.CreateShortcut(str(startup())).TargetPath) == target:
-                startup().unlink()
-            (HOME / 'managed.txt').unlink(missing_ok=True)
-        return
-    if action != wc.IDYES:
-        return
-    verify_bundle()
-    HOME.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=HOME,delete=False) as f:
-        temp = Path(f.name)
-    try:
-        shutil.copyfile(sys.executable, temp)
-        os.replace(temp, target)
-    finally:
-        temp.unlink(missing_ok=True)
-    (HOME / 'managed.txt').write_text('uestc-cli',encoding='ascii')
-    shortcut = shell.CreateShortcut(str(link))
-    shortcut.TargetPath = str(target)
-    shortcut.Arguments = '--run'
-    shortcut.WorkingDirectory = str(HOME)
-    shortcut.Description = NAME
-    shortcut.Save()
-    gui.MessageBox(0, '已安装。双击桌面的“成电校园（独立版）”打开。', NAME, wc.MB_OK)
+    per_monitor = getattr(ctypes.windll.user32, 'SetProcessDpiAwarenessContext', None)
+    if per_monitor:
+        per_monitor(ctypes.c_void_p(-4))
+    version = package_version(settings()[2].parents[2])
+    campus_setup.run_setup(source, version, icon_path(), TrayPanel.palettes[int(tray_preferences()[1])],
+                           verify_bundle, lambda: release_info(version), sys.argv[1:], crest_image)
 
 
 def persist_option(file, value):
@@ -1686,6 +1696,7 @@ class Campus:
     def launch(self):
         bash, node, cli, self.browser = settings()
         preflight(bash, node, cli)
+        self.current_version = package_version(cli.parents[2])
         # Keep legacy ports, isolate future profiles from the existing demo origins.
         offset = (10 if self.mode == '--demo' else 0) if self.profile < 3 else (10010 if self.mode == '--demo' else 10)
         preferred = PORT + self.profile + offset
@@ -1760,8 +1771,7 @@ class Campus:
 
         def lookup():
             try:
-                current = package_version(settings()[2].parents[2])
-                info = release_info(current)
+                info = release_info(self.current_version)
                 label = '更新到 ' + info[0] if info else '已是最新正式版或更高 · 点击复查'
                 self.messages.put(('release', (label, info, show)))
             except Exception:
@@ -1769,13 +1779,26 @@ class Campus:
         threading.Thread(target=lookup, daemon=True).start()
 
     def update(self):
-        if FROZEN and self.release:
-            os.startfile('https://github.com/itknow666/uestc-cli/releases/latest')
+        if self.checking or self.installing or self.locked:
             return
         if not self.release:
             self.check_release(True)
             return
         info = self.release
+        if FROZEN:
+            prompt = f'下载 v{info[0]} 并验证安装包？校验通过后将退出托盘并打开安装向导。请先保存编辑。'
+            if gui.MessageBox(self.hwnd, prompt, NAME, wc.MB_YESNO | wc.MB_ICONQUESTION) != wc.IDYES:
+                return
+            self.installing = True
+
+            def download():
+                try:
+                    path = download_setup(info)
+                except Exception:
+                    path = None
+                self.messages.put(('setup', path))
+            threading.Thread(target=download, daemon=True).start()
+            return
         if gui.MessageBox(self.hwnd, '更新到 ' + info[0] + ' 并重新启动？请先保存网页内容。\n\n' + info[3],
                           NAME, wc.MB_YESNO | wc.MB_ICONQUESTION) != wc.IDYES:
             return
@@ -1998,6 +2021,22 @@ class Campus:
                         self.update()
                     else:
                         gui.MessageBox(self.hwnd, self.release_label, NAME, wc.MB_OK)
+            elif key == 'setup':
+                self.installing = False
+                if data and not self.locked:
+                    try:
+                        import campus_setup
+                        campus_setup.start_program(data, '--install-dir', str(HOME))
+                        record_update('安装包已校验，已打开安装向导 v' + self.release[0])
+                        self.command(4)
+                        return
+                    except OSError:
+                        pass
+                if self.panel and self.panel.visible and self.panel.page == 'updates':
+                    self.panel.draw('updates')
+                if not self.locked:
+                    gui.MessageBox(self.hwnd, '下载、校验或启动失败，当前版本未变。可重试或打开发布页。',
+                                   NAME, wc.MB_ICONERROR)
             elif key == 'start':
                 self.previous = data
                 if data:
@@ -2074,6 +2113,10 @@ class Campus:
                     if item[0] == cmd:
                         self.panel.highlight(i)
                         self.panel.ensure_visible(i)
+            return
+        if isinstance(cmd, tuple) and cmd[0] == 'release-page':
+            if self.release and self.release == cmd[1] and not self.locked:
+                os.startfile('https://github.com/itknow666/uestc-cli/releases/tag/v' + self.release[0])
             return
         if isinstance(cmd, tuple) and cmd[0] == 'review-update':
             if self.release and self.release == cmd[1] and not self.locked:
@@ -2331,12 +2374,12 @@ if __name__ == '__main__':
     try:
         if FROZEN and '--verify' in sys.argv:
             verify_bundle()
-        elif FROZEN and '--run' not in sys.argv:
+        elif FROZEN:
             install_bundle()
         else:
             Campus().run()
     except Exception as exc:
-        if '--verify' in sys.argv:
+        if '--verify' in sys.argv or '--silent' in sys.argv:
             sys.exit(1)
         hint = str(exc) if isinstance(exc, RuntimeError) else '请核对桌面配置、程序文件和写入权限。'
         ctypes.windll.user32.MessageBoxW(None, '无法启动校园控制台。' + hint, NAME, 16)
