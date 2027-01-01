@@ -89,11 +89,37 @@ test('local sign-in limits failed credentials across clients and wipes invalid o
   assert.equal(count,6);
 });
 
+test('WebVPN accepts inline MFA only for the signed-in principal and the school service', async () => {
+  const target = 'https://webvpn.uestc.edu.cn/login?cas_login=true';
+  for (const [account, service] of [['current', target], ['other', target], ['current', '']] as const) {
+    let calls = 0;
+    const auth = new UestcAuth({
+      store: {loadSession:()=>({cookies:[],principal:'current'})} as unknown as UestcAuth['store'],
+      httpConfig: {fetchImpl: async () => {
+        if (++calls === 1) return new Response('', {status:302,headers:{location:'/authserver/login;jsessionid=trial'}});
+        return new Response(`<script>var reAuthParams = {service:'${service}',reAuthType:'4',
+          isMultifactor:true,reAuthUserId:'${account}'};</script>
+          <div class="reauth-tab-item" data-type="4" data-name="动态码"></div>`);
+      }},
+    });
+    if (account === 'current' && service) {
+      await auth.beginWebVpnReauth();
+      assert.equal(auth.getPendingReauth().service, target);
+      auth.endWebVpnReauth();
+    } else await assert.rejects(auth.beginWebVpnReauth(), /不一致|未指定服务/);
+    assert.throws(() => auth.getPendingReauth());
+    assert.equal(calls, 2);
+  }
+});
+
 test('WebVPN needs a matching school service and keeps the challenge in memory only', async () => {
   const target = 'https://webvpn.uestc.edu.cn/login?cas_login=true';
   const verify = 'https://idas.uestc.edu.cn/authserver/reAuthCheck/reAuthLoginView.do';
   for (const [location,service,valid] of [
     [verify,target,true], [verify,encodeURIComponent(target),true],
+    [verify+';jsessionid=mobile.42',target,true], [verify+';unknown=1',target,false],
+    [verify.replace('reAuthCheck','reauthcheck'),target,true],
+    [verify.replace('https:', 'http:'),target,false], [verify.replace('/authserver/',':444/authserver/'),target,false],
     [verify,target.replaceAll('/','\\/').replace('=','\\x3d'),true],
     [verify,target.replace(':','&#58;'),true], [verify,target+'#other',false],
     [verify+'?service='+encodeURIComponent(target),'',true], [verify,'',false],

@@ -114,6 +114,7 @@ export const webTools = String.raw`
       academicHelp(bar,{kind:'captcha',message:vpn ? 'WebVPN' : '直连'});
       bar.append(btn('从教务网页导入', () => openAcademicImport('schedule',vpn)));
     } else if (canUseWeb) {
+      academicHelp(bar, {kind:'service', http202:'incomplete', message:why});
       bar.append(btn('用教务网页同步', () => syncPhone(true), 'primary'));
     } else if (info.http202 === 'incomplete' && owner && $('phoneLogin') && !schoolPort && !syncPort) {
       bar.append(btn('导入电脑备份', () => openAcademicImport('snapshot', (info.selected || info.mode) === 'webvpn')));

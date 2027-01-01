@@ -348,9 +348,8 @@ export async function startUiServer(
   const mobile = options.android || options.ios || options.harmony;
   const sessions = localSessions(!!mobile);
   const device = options.desktop || desktopChannel(options.android ? 'android' : options.ios ? 'ios' : options.harmony ? 'harmony' : 'web');
-  // Only the Android and iOS shells have a native direct EAMS reader.
-  // HarmonyOS follows the desktop preference for the official campus WebVPN.
-  const academicAccess = createAcademicAccess(deps, !options.android && !options.ios);
+  // HarmonyOS 4.x also runs the Android APK. Saved and explicit routes take precedence.
+  const academicAccess = createAcademicAccess(deps, !options.ios);
   deps = { ...deps, academicAccess };
   const login = dashboardLogin(deps);
   const assistant = createAssistant();

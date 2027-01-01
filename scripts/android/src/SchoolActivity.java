@@ -19,7 +19,7 @@ public final class SchoolActivity extends Activity {
     static final String BASE = "https://" + EAMS + "/eams/";
     private boolean automatic;
     private SchoolRead current;
-    private boolean attempted;
+    private boolean attempted, pageFailed;
     private static final String[] STEPS = {
         "连接教务网页", "核对学号", "确认学期", "打开课表", "读取课表", "读取期末考试",
         "读取期中考试", "读取补考", "读取缓考", "复核学号"
@@ -35,15 +35,30 @@ public final class SchoolActivity extends Activity {
     static boolean allowed(Uri uri, boolean main) {
         if (uri == null || !"https".equals(uri.getScheme())) return false;
         String host = uri.getEncodedAuthority();
+        if (host != null && host.endsWith(":443")) host = host.substring(0, host.length() - 4);
         return EAMS.equals(host) || "idas.uestc.edu.cn".equals(host) ||
             (!main && host != null && host.matches("[a-zA-Z0-9.-]+[.]uestc[.]edu[.]cn"));
     }
 
+    // Compare encoded paths only. Ignore a servlet session suffix for page recognition,
+    // never for navigation or for deciding whether a callback belongs to this document.
+    static String schoolPath(Uri uri) {
+        String path = uri.getEncodedPath();
+        return path == null ? "" : path.replaceFirst("(?i);jsessionid=[A-Za-z0-9._~-]+$", "");
+    }
+
+    static boolean sameDocument(String finished, String current) {
+        if (finished == null || current == null) return false;
+        Uri a = Uri.parse(finished), b = Uri.parse(current);
+        return allowed(a, true) && allowed(b, true) && a.getHost().equals(b.getHost())
+            && java.util.Objects.equals(a.getEncodedPath(), b.getEncodedPath())
+            && java.util.Objects.equals(a.getEncodedQuery(), b.getEncodedQuery());
+    }
+
     private boolean academicPage() {
-        if (web.getUrl() == null) return false;
+        if (pageFailed || web.getUrl() == null) return false;
         Uri url = Uri.parse(web.getUrl());
-        return allowed(url, true) && EAMS.equals(url.getHost()) && url.getPath() != null
-            && url.getPath().startsWith("/eams/");
+        return allowed(url, true) && EAMS.equals(url.getHost()) && schoolPath(url).startsWith("/eams/");
     }
 
     private Button button(String caption, View.OnClickListener listener) {
@@ -149,6 +164,7 @@ public final class SchoolActivity extends Activity {
                 if (current != null) current.cancel();
                 current = null;
                 attempted = false;
+                pageFailed = false;
                 verificationPath = null;
                 if (automatic) {
                     read.setText("继续同步");
@@ -160,12 +176,23 @@ public final class SchoolActivity extends Activity {
                 address.setText(uri.getHost());
             }
             @Override public void onPageFinished(WebView v, String url) {
-                if (isDestroyed() || isFinishing() || !url.equals(v.getUrl()) || attempted) return;
+                if (isDestroyed() || isFinishing() || pageFailed || !sameDocument(url, v.getUrl()) || attempted) return;
                 read.setEnabled(academicPage());
                 if (automatic && SchoolService.verifiedPage(url)) readTable();
             }
             @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
-                if (r.isForMainFrame()) hint.setText("学校页面未加载完成，请检查校园网络。原来的课表和考表已保留。");
+                if (r.isForMainFrame()) failed();
+            }
+            @Override public void onReceivedHttpError(WebView v, WebResourceRequest r, WebResourceResponse e) {
+                if (r.isForMainFrame()) failed();
+            }
+            private void failed() {
+                pageFailed = true;
+                navigation++;
+                if (current != null) current.cancel();
+                current = null;
+                read.setEnabled(false);
+                hint.setText("学校页面未加载完成，请检查校园网络。原来的课表和考表已保留。");
             }
             @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
                 finish();
@@ -216,7 +243,7 @@ public final class SchoolActivity extends Activity {
             current = new SchoolRead(web, this::progress, result -> {
                 if (isFinishing() || isDestroyed() || navigation != page) return;
                 current = null;
-                String path = web.getUrl() == null ? null : Uri.parse(web.getUrl()).getPath();
+                String path = web.getUrl() == null ? null : schoolPath(Uri.parse(web.getUrl()));
                 boolean onCourse = "/eams/courseTableForStd.action".equals(path);
                 boolean onExam = "/eams/stdExamTable.action".equals(path);
                 String stage = STEPS[step] + "（" + step + "/9）";
@@ -285,7 +312,9 @@ public final class SchoolActivity extends Activity {
                     retry(stage + "时未识别到完整数据，请核对账号与学期，或关闭后手动读取。");
                     return;
                 }
-                setResult(RESULT_OK, new Intent().putExtra("table", result));
+                CookieManager.getInstance().flush();
+                setResult(RESULT_OK, new Intent().putExtra("table", result)
+                    .putExtra("syncId", getIntent().getIntExtra("syncId", -1)));
                 finish();
             });
             current.start(getIntent().getStringExtra("term"));

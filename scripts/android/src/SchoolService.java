@@ -24,8 +24,8 @@ public final class SchoolService extends Service {
     static boolean verifiedPage(String url) {
         if (url == null) return false;
         Uri uri = Uri.parse(url);
-        String path = uri.getPath();
-        return "https".equals(uri.getScheme()) && SchoolActivity.EAMS.equals(uri.getEncodedAuthority()) &&
+        String path = SchoolActivity.schoolPath(uri);
+        return SchoolActivity.allowed(uri, true) && SchoolActivity.EAMS.equals(uri.getHost()) &&
             ("/eams/home.action".equals(path) || "/eams/courseTableForStd.action".equals(path) ||
              "/eams/stdExamTable.action".equals(path));
     }
@@ -61,7 +61,7 @@ public final class SchoolService extends Service {
                 return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
             }
             @Override public void onPageFinished(WebView v, String url) {
-                if (current != null || receiver == null || !url.equals(v.getUrl())) return;
+                if (current != null || receiver == null || !SchoolActivity.sameDocument(url, v.getUrl())) return;
                 if (!verifiedPage(url)) { complete("verify"); return; }
                 current = new SchoolRead(v, stage -> {}, SchoolService.this::complete);
                 current.start(term);

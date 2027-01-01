@@ -164,7 +164,8 @@ export const preferences = String.raw`
       choice.disabled = data.fixed;
       automatic.checked = !!data.autoSync;
       automatic.disabled = !owner;
-      verify.hidden = !syncPort || !owner || data.mode === 'webvpn' || data.fixed;
+      const vpnAuto = data.mode === 'auto' && data.preferred === 'webvpn' && !data.schoolWeb;
+      verify.hidden = !syncPort || !owner || data.mode === 'webvpn' || data.fixed || vpnAuto;
       verify.textContent = data.schoolWeb ? '重新验证并同步' : '验证并开启自动同步';
       const route = options.find(([k]) => k === data.selected)?.[1];
       status.textContent = [
@@ -180,7 +181,8 @@ export const preferences = String.raw`
         !data.running && data.nextAt && '下次检查 ' + fmt(data.nextAt)
       ].filter(Boolean) : [];
       history.replaceChildren(...dates.map(text=>node('span',text)));
-      routeInfo.textContent = (data.selected === 'auto' ? schoolPort ? '优先直连，网络不可达时使用学校 WebVPN。' :
+      routeInfo.textContent = (data.schoolWeb ? '已启用教务网页同步，使用学校网页直连。' :
+        data.selected === 'auto' ? data.preferred === 'direct' ? '优先直连，网络不可达时使用学校 WebVPN。' :
         '优先使用学校 WebVPN，网络不可达时直连。电费、一卡通不受此设置影响。' :
         route ? '当前使用' + route + '。' : '') + (owner && !data.fixed ? '设置按账号保存在本机。' : '');
       showUpdates();

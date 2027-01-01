@@ -105,7 +105,7 @@ it('uses one anonymous reachability check for concurrent academic reads and shar
   assert.equal(probes, 1);
 });
 
-it('starts HarmonyOS on campus WebVPN and keeps native school readers direct, without replaying 202', async () => {
+it('prefers campus WebVPN for Android and HarmonyOS, keeps iOS direct and never replays 202', async () => {
   for (const platform of ['harmony', 'android', 'ios'] as const) {
     const hosts: string[] = [];
     const { deps, writes } = fixture(async url => {
@@ -118,7 +118,13 @@ it('starts HarmonyOS on campus WebVPN and keeps native school readers direct, wi
       const cookie = entry.headers.get('set-cookie')!.split(';')[0]!;
       const res = await fetch(ui.baseUrl + '/api/campus/courses?keyword=test', { headers: { cookie } });
       assert.equal(((await res.json()) as {ok: boolean}).ok, false);
-      assert.deepEqual(hosts, [platform === 'harmony' ? 'webvpn.uestc.edu.cn' : 'eams.uestc.edu.cn']);
+      const expected = platform === 'ios' ? 'direct' : 'webvpn';
+      assert.deepEqual(hosts, [expected === 'webvpn' ? 'webvpn.uestc.edu.cn' : 'eams.uestc.edu.cn']);
+      const route = await fetch(ui.baseUrl + '/api/academic/route', { headers: { cookie } });
+      const { data } = await route.json() as { data: { preferred: string; selected: string; mode: string } };
+      assert.equal(data.preferred, expected);
+      assert.equal(data.selected, expected);
+      assert.equal(data.mode, 'auto');
       assert.deepEqual(writes, []);
     } finally {
       await ui.close();
@@ -286,6 +292,44 @@ it('requires an authenticated same-origin route change and reports an incomplete
     assert.equal(writes.length, 0);
   } finally {
     await ui.close();
+  }
+});
+
+it('initializes the school VPN session, follows only the login chain and verifies the portal', async () => {
+  const paths: string[] = [];
+  const redirect = (location: string) => new Response('', { status:302, headers:{location} });
+  const { deps } = fixture(async url => {
+    const step = new URL(url);
+    paths.push(step.pathname);
+    switch (paths.length) {
+      case 1: return redirect('/authserver/login;jsessionid=example');
+      case 2: return redirect('https://webvpn.uestc.edu.cn/login;jsessionid=sample?ticket=TEST');
+      case 3: assert.equal(step.search, ''); return new Response('login');
+      case 4: assert.equal(step.search, '?ticket=TEST'); return redirect('/cas/callback');
+      case 5: return redirect('https://outside.invalid/saved-destination');
+      default: return new Response('[]');
+    }
+  });
+  deps.auth.markSubsystemReady = () => {};
+  deps.auth.persist = () => {};
+  const result = await new SubsystemManager(deps.auth).ensureReady('webvpn');
+  assert.equal(result.status, 200);
+  assert.deepEqual(paths, ['/authserver/login','/authserver/login;jsessionid=example','/login',
+    '/login;jsessionid=sample','/cas/callback','/user/portal_groups']);
+});
+
+it('stops a WebVPN sign-in on pending or denied responses without replaying the ticket', async () => {
+  for (const status of [202, 403]) {
+    let calls = 0;
+    const { deps, writes } = fixture(async url => {
+      if (++calls === 1) return new Response('', {status:302,headers:{location:'https://webvpn.uestc.edu.cn/login?ticket=TEST'}});
+      assert.equal(new URL(url).search, '');
+      return new Response('pending', {status});
+    });
+    await assert.rejects(new SubsystemManager(deps.auth).ensureReady('webvpn'),
+      status === 202 ? incomplete : (e: unknown) => e instanceof AppError && e.kind === 'security');
+    assert.equal(calls, 2);
+    assert.equal(writes.length, 0);
   }
 });
 

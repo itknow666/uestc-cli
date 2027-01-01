@@ -234,7 +234,7 @@ public final class MainActivity extends Activity {
                     Intent request = new Intent(MainActivity.this, interactive ? SchoolActivity.class : SchoolService.class)
                             .putExtra("protect", controls.protectedScreen())
                             .putExtra("account", fields[1]).putExtra("term", fields[2]).putExtra("kind", "sync");
-                    if (interactive) startActivityForResult(request, SYNC);
+                    if (interactive) startActivityForResult(request.putExtra("syncId", id), SYNC);
                     else runSync(request, id);
                 } catch (RuntimeException ex) { finishSync(id, "unavailable"); }
             }
@@ -243,11 +243,21 @@ public final class MainActivity extends Activity {
     }
 
     private void runSync(Intent request, int id) {
-        request.putExtra("result", new ResultReceiver(handler) {
+        ResultReceiver receiver = new ResultReceiver(handler) {
             @Override protected void onReceiveResult(int code, Bundle data) {
-                finishSync(id, data.getString("pair"));
+                finishSync(id, data == null ? null : data.getString("pair"));
             }
-        });
+        };
+        // The school reader lives in a second process. Send a framework receiver,
+        // so its class loader doesn't need the anonymous Activity subclass.
+        Parcel parcel = Parcel.obtain();
+        try {
+            receiver.writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            request.putExtra("result", ResultReceiver.CREATOR.createFromParcel(parcel));
+        } finally {
+            parcel.recycle();
+        }
         ServiceConnection job = new ServiceConnection() {
             @Override public void onServiceConnected(ComponentName name, IBinder binder) {}
             @Override public void onServiceDisconnected(ComponentName name) { finishSync(id, "network"); }
@@ -276,7 +286,9 @@ public final class MainActivity extends Activity {
         if (request == DeviceControls.AUTH) {
             controls.result(result == RESULT_OK);
         } else if (request == SYNC) {
-            finishSync(syncId, result == RESULT_OK && data != null ? data.getStringExtra("table") : "cancel");
+            if (result == RESULT_OK && data != null) {
+                finishSync(data.getIntExtra("syncId", -1), data.getStringExtra("table"));
+            } else finishSync(syncId, "cancel");
         } else if (request == SCHOOL) {
             String table = result == RESULT_OK && data != null ? data.getStringExtra("table") : null;
             if (pendingSchool != null && pendingSchool == school)

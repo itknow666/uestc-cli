@@ -9,7 +9,8 @@ import { encryptIdasPassword } from '../core/crypto.js';
 import { AppError, http202Outcome } from '../core/errors.js';
 import { SUBSYSTEM_REGISTRY } from './subsystem.js';
 import { assertAuthResponse } from '../core/response.js';
-import { decodeHtmlEntities, extractElementById, extractInputs, stripHtmlTags } from '../core/html.js';
+import { matchesService, webVpnSignIn } from './webvpnLogin.js';
+import { extractElementById, extractInputs, stripHtmlTags } from '../core/html.js';
 import { SafeHttpClient, type SafeHttpClientConfig } from '../core/http.js';
 import { writeDiag } from '../core/output.js';
 import { renderQrToTerminal } from '../core/qr.js';
@@ -94,16 +95,6 @@ export interface UestcAuthOptions {
   authBase?: string;
   personCenterUrl?: string;
   wechatEndpoints?: WechatEndpoints;
-}
-
-// Compare declarations as data only. Never execute school page scripts,
-// accept unrelated services or use a response-provided destination.
-function matchesService(value: string, expected: string) {
-  if (!value || value.length > 1024) return false;
-  const literal = decodeHtmlEntities(value.replace(/\\(?:x([0-9a-f]{2})|u([0-9a-f]{4})|(\/))/gi,
-    (_, byte, unit, slash) => slash || String.fromCharCode(parseInt(byte || unit, 16))));
-  try { return literal === expected || decodeURIComponent(literal) === expected; }
-  catch { return false; }
 }
 
 export class UestcAuth {
@@ -434,27 +425,11 @@ export class UestcAuth {
       throw new AppError('login', '请先完成校园账号登录');
     const entry = new URL(SUBSYSTEM_REGISTRY.webvpn.ssoUrl);
     const service = entry.searchParams.get('service');
-    const options = { channel:'campus', followRedirects:false, useWebVpn:false } as const;
-    const declared: string[] = [];
-    let response = await this.http.get(entry.href, options);
-    for (let hop = 0; hop < 3 && [301,302,303,307,308].includes(response.status); hop++) {
-      const location = response.headers.get('location');
-      if (!location) break;
-      let step: URL;
-      try { step = new URL(location, response.url); }
-      catch { throw new AppError('security', '学校验证地址无效'); }
-      if (step.origin !== entry.origin || step.username || step.password ||
-          !/^\/authserver\/(?:reAuthCheck(?:\/reAuthLoginView)?|reAuthLoginView)(?:\.do)?$/.test(step.pathname))
-        throw new AppError('login', '学校未提供 WebVPN 二次验证页，请返回同步设置。');
-      const destinations = step.searchParams.getAll('service');
-      if (destinations.length > 1 || destinations.some(value => !service || !matchesService(value,service)))
-        throw new AppError('security', '学校验证地址与 WebVPN 不一致，已停止。');
-      declared.push(...destinations);
-      response = await this.http.get(step.href, options);
-    }
-    assertAuthResponse(response, this.authBase);
-    if (!isReauthUrl(new URL(response.url).pathname) || principal !== this.getPrincipal())
+    const result = await webVpnSignIn(this.http, entry, true);
+    if (result.kind !== 'challenge' || principal !== this.getPrincipal())
       throw new AppError('login', '无法确认当前账号的 WebVPN 验证请求');
+    const { response, declared } = result;
+    assertAuthResponse(response, this.authBase);
     const pending = parseReauthPage(response.body, undefined, new URL(response.url));
     if (pending.reAuthUserId !== principal)
       throw new AppError('security', '学校验证账号与当前校园账号不一致，已停止。');

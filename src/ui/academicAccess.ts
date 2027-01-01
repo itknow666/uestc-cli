@@ -51,6 +51,7 @@ export function createAcademicAccess(deps: UiServerDeps, vpnFirst = true) {
   };
 
   return {
+    preferred: vpnFirst ? 'webvpn' : 'direct',
     info: () => ({ mode, selected, fixed: !!fixed }),
     reset,
     set(value: string | null) {
@@ -68,8 +69,12 @@ export function createAcademicAccess(deps: UiServerDeps, vpnFirst = true) {
           const check = detectRoute(deps, vpnFirst);
           selection = check;
           // Keep concurrent semester/grade reads on one probe. Do not hold an error indefinitely.
-          check.catch(() => {
-            if (selection === check) expires = Date.now() + 60000;
+          check.catch(err => {
+            if (selection !== check) return;
+            // Report which route returned the pending response without replaying it.
+            if (err instanceof AppError && (err.details?.status === 202 || err.kind === 'captcha' || err.kind === 'security'))
+              selected = vpnFirst ? 'webvpn' : 'direct';
+            expires = Date.now() + 60000;
           });
         }
         const current = selection;

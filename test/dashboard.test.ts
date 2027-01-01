@@ -1673,8 +1673,8 @@ it('refreshes an open dashboard from the local automatic sync without another EA
     'local auto refresh passed',['--virtual-time-budget=3000']);
 });
 
-it('changes only the academic route on explicit click and stops on another challenge', {skip: !browser},()=>{
-  const html=renderDashboardHtml({nonce});
+for (const pending of [true, false]) it('switches routes only on click for ' + (pending ? 'mobile pending 202' : 'desktop challenge'), {skip: !browser},()=>{
+  const html=renderDashboardHtml({nonce, mobile:pending});
   const mock=`<script nonce="${nonce}">
     const brief={...${JSON.stringify(snapshot.brief)},principal:'fixture'};
     let syncs=0,changes=0;
@@ -1684,7 +1684,8 @@ it('changes only the academic route on explicit click and stops on another chall
       if(path==='/api/dashboard')data={brief,health:'active',courses:[]};
       if(path==='/api/eams/sync'){
         syncs++;
-        return {ok:false,json:async()=>({ok:false,error:{kind:'captcha',message:changes?'WebVPN HTTP 202':'直连 HTTP 202'}})};
+        return {ok:false,json:async()=>({ok:false,error:${pending} && !changes ? {kind:'service',http202:'incomplete',message:'直连 HTTP 202'} :
+          {kind:'captcha',message:changes?'WebVPN HTTP 202':'直连 HTTP 202'}})};
       }
 
       if(path==='/api/academic/route'){
@@ -1705,7 +1706,9 @@ it('changes only the academic route on explicit click and stops on another chall
         await wait();
         document.querySelector('#btnSync').click(); await wait();
         if(syncs!==1 || changes) throw Error('automatic retry');
-        document.querySelector('#problem button').click(); await wait();
+        const button=document.querySelector('#problem button');
+        if (!button?.textContent.includes('WebVPN')) throw Error('missing switch action');
+        button.click(); await wait();
         const box=document.querySelector('#problem');
         if(syncs!==2 || changes!==1 || !box.textContent.includes('打开学校 WebVPN') || box.textContent.includes('切换教务'))
           throw Error('switch failed '+box.textContent);
@@ -3655,8 +3658,8 @@ it('Android stops at the first verification page without requesting other tables
     [401, 'verify', ''], [403, 'denied', ''], [503, 'network', ''],
   ] as const) {
     let calls = 0;
-    const run = (origin: string, body: string) => sync.runInNewContext({
-      URL, location: { origin, pathname: '/eams/home.action' },
+    const run = (origin: string, body: string, suffix = '') => sync.runInNewContext({
+      URL, location: { origin, pathname: '/eams/home.action' + suffix },
       document: { title: '本科教务系统', body: { innerText: body }, querySelector: () => null },
       fetch: async () => { calls++; return { status, text: async () => payload }; },
     });
@@ -3664,8 +3667,12 @@ it('Android stops at the first verification page without requesting other tables
     await assert.rejects(run(home + '.example.org', '首页'), /verify/);
     await assert.rejects(run(home, '请完成验证'), /verify/);
     assert.equal(calls, 0);
+    await assert.rejects(run(home, '首页', ';other=bad'), /verify/);
+    await assert.rejects(run(home, '首页', ';jsessionid=abc/other'), /verify/);
     await assert.rejects(run(home, '首页'), new RegExp(message));
     assert.equal(calls, 1);
+    await assert.rejects(run(home, '首页', ';jsessionid=abc.123'), new RegExp(message));
+    assert.equal(calls, 2);
   }
 });
 
@@ -3840,7 +3847,8 @@ it('mobile pending 202 offers opt-in school sync without replay, preserves parti
         const action=()=>find('#problem .school-actions .btn-primary');
         if(!action() || problem.hidden || !action().textContent.includes('用教务网页同步') ||
             !problem.textContent.includes('HTTP 202') || problem.textContent.includes('验证') ||
-            !problem.textContent.includes('每 6 小时') || direct!==1 || begins || saves)throw Error('pending handling');
+            !problem.textContent.includes('每 6 小时') || !problem.textContent.includes('切换至学校 WebVPN 并同步') ||
+            direct!==1 || begins || saves)throw Error('pending handling');
         action().click();await wait();
         if(begins!==1 || saves || problem.hidden || sync.disabled || direct!==1)throw Error('cancel changed state');
         sync.click();await wait();
@@ -3856,6 +3864,45 @@ it('mobile pending 202 offers opt-in school sync without replay, preserves parti
   </script>`;
   checkInBrowser(html.replace('</head>',mock+'</head>').replace('</body>',probe+'</body>'),
     'phone pending recovery passed',['--virtual-time-budget=4000','--window-size=390,844']);
+});
+
+it('uses WebVPN-first auto sync on Android without starting the direct school reader', {skip: !browser}, () => {
+  const html = renderDashboardHtml({ nonce, mobile:true });
+  const mock = `<script nonce="${nonce}">
+    const brief={...${JSON.stringify(snapshot.brief)},principal:'fixture'};
+    const academic={mode:'auto',selected:'auto',preferred:'webvpn',autoSync:false};
+    let saved=0, reader=0;
+    window.fetch=async(url,opts)=>{
+      const {pathname,searchParams}=new URL(url,'http://localhost');
+      if(pathname==='/api/academic/school') reader++;
+      if(pathname==='/api/academic/route' && opts.method==='POST'){
+        const body=JSON.parse(opts.body);
+        if(body.owner && body.autoSync && searchParams.get('mode')==='auto') saved++;
+        academic.autoSync=body.autoSync;
+      }
+      const data=pathname==='/api/academic/route'?academic:{brief,health:'active',courses:[],exams:[],academic};
+      return {ok:true,json:async()=>({ok:true,data})};
+    };
+  </script>`;
+  const probe = `<script nonce="${nonce}">
+    window.addEventListener('load',async()=>{
+      const wait=()=>new Promise(done=>setTimeout(done,150)), find=s=>document.querySelector(s);
+      try {
+        const ports=new MessageChannel();
+        ports.port1.onmessage=()=>reader++;
+        window.dispatchEvent(new MessageEvent('message',{data:'campus-sync',ports:[ports.port2]}));
+        await wait();
+        find('[data-desk=settings]').click(); await wait();
+        find('[aria-controls=pref-academic]').click(); await wait();
+        if (!find('.pref-sync').textContent.includes('优先使用学校 WebVPN')) throw Error('wrong route notice');
+        find('[aria-label="自动同步课表和考表"]').click(); await wait();
+        if (saved!==1 || reader) throw Error('unexpected school reader or missing settings');
+        document.body.textContent='android auto sync passed';
+      } catch(e) { document.body.textContent=e.message; }
+    });
+  </script>`;
+  checkInBrowser(html.replace('</head>',mock+'</head>').replace('</body>',probe+'</body>'),
+    'android auto sync passed',['--virtual-time-budget=4000']);
 });
 
 it('offers settings for incomplete mobile sync without replay when there is no native school reader', {skip: !browser}, () => {

@@ -67,6 +67,7 @@ export function createAcademicSync(deps: UiServerDeps, idle: () => boolean, setB
   const active = () => !stopped && !!owner && owner === deps.auth.getPrincipal() && settings.enabled;
   const info = () => ({
     ...access.info(),
+    preferred: access.preferred,
     autoSync: active(),
     ...(active() && settings.schoolWeb ? { schoolWeb: true } : {}),
     running, step, attemptedAt, scheduleAt, examsAt,

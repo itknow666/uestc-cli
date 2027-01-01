@@ -7,6 +7,7 @@ import { toWebVpnUrl } from '../core/webvpn.js';
 import { redactUrl } from '../core/redact.js';
 import type { UestcAuth } from './idas.js';
 import { isReauthUrl } from './reauth.js';
+import { completeWebVpnLogin, webVpnSignIn } from './webvpnLogin.js';
 
 export type SubsystemName =
   | 'online'
@@ -127,33 +128,12 @@ export class SubsystemManager {
 
   private async ensureWebVpnReady(): Promise<{ url: string; status: number }> {
     const entry = SUBSYSTEM_REGISTRY.webvpn;
-    // 手动两跳换票，避免跟随 WebVPN 登录后残留的历史内网回跳地址导致卡死或超时
-    const first = await this.http.get(entry.ssoUrl, {
-      channel: 'campus',
-      followRedirects: false,
-      useWebVpn: false,
-    });
-    assertNotAntiBotChallenge(first, entry.label);
-    // An authenticated campus account may still lack a separate WebVPN session.
-    // Keep the stage, never the SSO location, ticket or response contents.
-    let requiresMfa = false;
-    let stage = '统一认证尚未返回 WebVPN 登录结果';
-    const loc1 = first.headers.get('location');
-    if (first.status >= 300 && first.status < 400 && loc1) {
-      const ticketParsed = new URL(loc1, entry.ssoUrl);
-      if (ticketParsed.origin === new URL(entry.ssoUrl).origin && isReauthUrl(ticketParsed.pathname)) {
-        requiresMfa = true;
-        stage = '学校要求额外身份验证';
-      } else if (ticketParsed.origin === 'https://webvpn.uestc.edu.cn' && ticketParsed.pathname === '/login' &&
-          !ticketParsed.username && !ticketParsed.password) {
-        const second = await this.http.get(ticketParsed.toString(), {
-          channel: 'campus',
-          followRedirects: false,
-          useWebVpn: false,
-        });
-        assertNotAntiBotChallenge(second, entry.label);
-        stage = 'WebVPN 尚未确认登录';
-      }
+    const result = await webVpnSignIn(this.http, new URL(entry.ssoUrl), false);
+    const requiresMfa = result.kind === 'challenge' || result.kind === 'required';
+    let stage = requiresMfa ? '学校要求额外身份验证' : '统一认证尚未返回 WebVPN 登录结果';
+    if (result.kind === 'callback') {
+      await completeWebVpnLogin(this.http, result.url);
+      stage = 'WebVPN 尚未确认登录';
     }
     return this.confirmWebVpn(stage, requiresMfa);
   }

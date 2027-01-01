@@ -2,9 +2,10 @@
 // Same-origin, read-only business requests. Do not follow redirects or answer challenges.
 async function syncSchool(label, report = () => {}, signal) {
   const base = 'https://eams.uestc.edu.cn/eams/';
-  const home = location.pathname === '/eams/home.action';
-  const courses = location.pathname === '/eams/courseTableForStd.action';
-  const examsPage = location.pathname === '/eams/stdExamTable.action';
+  const path = location.pathname.replace(/;jsessionid=[A-Za-z0-9._~-]+$/i, '');
+  const home = path === '/eams/home.action';
+  const courses = path === '/eams/courseTableForStd.action';
+  const examsPage = path === '/eams/stdExamTable.action';
   if (location.origin !== new URL(base).origin || !(home || courses || examsPage) || !document.body)
     throw Error('verify');
   // The standalone course selector has no menu, logout link or "我的课表" title.

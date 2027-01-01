@@ -668,8 +668,8 @@ ${bootstrapCode}
         ? '校园账号已登录。请在学校 WebVPN 页面核实访问权限或完成额外验证。'
         : '请在学校 WebVPN 页面核实访问权限或完成额外验证。';
       box.replaceChildren(el('div', {className:'phone-academic-help webvpn-help'}, [
-        el('strong', {text:box.textContent}),
-        el('span', {text:canVerify ? (resume?'完成学校 WebVPN 二次验证后继续获取课表。':'请在应用内完成学校的 WebVPN 二次验证。验证通过后将同步课表和考表。')
+        el('strong', {text:canVerify ? '需要完成学校 WebVPN 二次验证' : box.textContent}),
+        el('span', {text:canVerify ? (resume?'完成学校 WebVPN 二次验证后继续获取课表。':'无需另装 VPN 应用。验证方式以学校提供的选项为准，通过后将同步课表和考表。')
           : message + '网页和应用的登录状态相互独立。'}),
         el('div', {className:'desk-flex school-actions'}, [
           ...(canVerify ? [el('button', {type:'button', className:'btn btn-primary', text:'验证 WebVPN 并同步', onclick:()=>beginVpn(resume)})] : []),
@@ -686,6 +686,22 @@ ${bootstrapCode}
     } else if (e.kind === 'captcha' || e.http202 === 'incomplete') {
       const vpn = e.message.includes('WebVPN') || (state.academic?.selected || state.academic?.mode) === 'webvpn';
       const incomplete = e.http202 === 'incomplete';
+      const canSwitchVpn = incomplete && !vpn && !state.academic?.fixed &&
+        state.academic?.mode !== 'webvpn' && !!state.brief?.principal;
+      function switchVpnButton(resync, className, text) {
+        const change = el('button', {type:'button', className, text, onclick:async () => {
+          change.disabled = true;
+          try {
+            await desk.switchAcademicVpn();
+            if (resync) await refresh('sync');
+            else change.textContent = '已切换至学校 WebVPN，请重新查询';
+          } catch (err) {
+            change.disabled = false;
+            change.textContent = err.message || '切换失败，请稍后重试';
+          }
+        }});
+        return change;
+      }
       // A pending response is not a request for verification. Never repeat it
       // or change the connection automatically. The user can opt into the
       // phone's existing, interactive school flow for the current term.
@@ -724,6 +740,7 @@ ${bootstrapCode}
         if (schoolPort) actions.append(el('button', { type:'button', className:'btn',
           text:syncPort || incomplete ? '手动读取考表' : '读取考表',
           onclick:() => desk.openAcademicImport($('deskExamType').value === 'all' ? '1' : $('deskExamType').value) }));
+        if (canSwitchVpn) actions.prepend(switchVpnButton(true, 'btn', '切换至学校 WebVPN 并同步'));
         const hint = el('div', { className:'phone-academic-help' }, [title, message, actions]);
         if (localImport || box.textContent.startsWith('教务同步未全部完成') || box.dataset.module) {
           hint.append(el('details', {}, [el('summary',{text:localImport ? '查看同步详情' : '查看未更新的项目'}),el('span',{text:box.textContent})]));
@@ -731,7 +748,13 @@ ${bootstrapCode}
         box.replaceChildren(hint);
         return;
       }
-      if (incomplete) return;
+      if (incomplete) {
+        if (canSwitchVpn) {
+          const resync = box === $('problem') && !e.otherTerm;
+          box.append(' ', switchVpnButton(resync, 'link', resync ? '切换至学校 WebVPN 并同步' : '切换至学校 WebVPN'));
+        }
+        return;
+      }
       box.append(' ', el('a', {
         href: vpn ? 'https://webvpn.uestc.edu.cn/' : 'https://eams.uestc.edu.cn/eams/login.action',
         text: vpn ? '打开学校 WebVPN' : '打开本科教务系统',
@@ -739,18 +762,7 @@ ${bootstrapCode}
       }));
       if (box === $('problem') && state.brief?.principal) {
         if (!schoolPort && !vpn && !state.academic?.fixed && e.message.includes('直连')) {
-          const change = el('button', { type:'button', className:'link', text:'切换教务到学校 WebVPN 并同步',
-            onclick:async () => {
-              change.disabled = true;
-              try {
-                await desk.switchAcademicVpn();
-                await refresh('sync');
-              } catch (err) {
-                change.disabled = false;
-                change.textContent = err.message || '切换失败，请稍后重试';
-              }
-            } });
-          box.prepend(change, ' ');
+          box.prepend(switchVpnButton(true, 'link', '切换教务到学校 WebVPN 并同步'), ' ');
         }
         box.append(' 学校验证页与控制台会话独立，完成后可在学校页继续操作或导入表格。', el('button', {
           type:'button', className:'link', text:'从教务网页导入', onclick:() => desk.openAcademicImport('schedule', vpn)
@@ -2060,7 +2072,11 @@ ${bootstrapCode}
             cancelChallenge=null;
             resolve(reply);
           }catch(e){
-            if(run===generation){status.textContent=e.message||'验证未完成';$('retryLogin').hidden=false;}
+            if (run !== generation) return;
+            const alternative = vpnLogin && action === 'wechat' && methods.find(m=>m.kind==='dynamic_code');
+            status.textContent = (e.message || '验证未完成') +
+              (alternative ? ' 可选择学校提供的「' + alternative.name + '」。' : '');
+            $('retryLogin').hidden=false;
           }finally{pick.disabled=send.disabled=submit.disabled=false;}
         }
         pick.onchange=()=>{

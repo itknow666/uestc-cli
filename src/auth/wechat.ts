@@ -184,6 +184,11 @@ export async function startWechatSession(
     ...(options.mode === 'reauth' ? { headers: { Referer: REAUTH_REFERER } } : {}),
   });
 
+  if (options.mode === 'reauth' && new URL(resp.url).origin === new URL(authBase).origin &&
+      new URL(authBase).origin !== new URL(openBase).origin) {
+    assertAuthResponse(resp, authBase);
+    throw new AppError('login', '学校未返回微信二次扫码页面，请检查可用的验证方式。');
+  }
   assertAuthResponse(resp, openBase);
   const params = parseWechatAuthParams(resp.url, authBase);
   const xmlResp = await http.get(buildWechatQrXmlUrl(params, openBase), { channel: 'wechat' });
